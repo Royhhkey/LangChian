@@ -24,15 +24,25 @@ interface IndustryStats {
   count: number;
 }
 
-let cachedEmails: InvoiceEmail[] | null = null;
-let cachedInvoices: InvoiceInfo[] | null = null;
+/**
+ * 按时间范围从 QQ 邮箱拉取发票相关邮件，并通过 LLM 解析成结构化发票列表。
+ *
+ * months 表示要向前追溯的月份数，例如 1 表示最近一个月。
+ */
+async function getInvoices(options?: { months?: number }): Promise<InvoiceInfo[]> {
+  const now = new Date();
+  const months = options?.months && options.months > 0 ? options.months : 1;
 
-async function getInvoices(): Promise<InvoiceInfo[]> {
-  if (cachedInvoices) return cachedInvoices;
+  const since = new Date(now);
+  since.setMonth(now.getMonth() - months);
 
-  console.log("开始从 QQ 邮箱拉取发票邮件...");
+  console.log(
+    `开始从 QQ 邮箱拉取自 ${since.toISOString()} 以来的发票相关邮件...`
+  );
+
   const emails = await fetchInvoiceEmails({
-    limit: 100,
+    limit: 200,
+    since,
   });
   console.log(`共获取到 ${emails.length} 封包含“发票”关键字的邮件。`);
 
@@ -40,17 +50,18 @@ async function getInvoices(): Promise<InvoiceInfo[]> {
   const invoices = await extractInvoicesWithLLM(emails);
   console.log(`成功解析出 ${invoices.length} 条发票记录。`);
 
-  cachedEmails = emails;
-  cachedInvoices = invoices;
   return invoices;
 }
 
 const getInvoiceStatsTool = tool(
   async (input: { industry?: string; months?: number }) => {
-    const invoices = await getInvoices();
+    const months = input.months && input.months > 0 ? input.months : 1;
 
+    // 1）先用自然语言里的时间范围（months）来决定从 QQ 邮箱拉取多久以来的邮件
+    const invoices = await getInvoices({ months });
+
+    // 2）再根据开票日期做一次精确筛选
     const now = new Date();
-    const months = input.months && input.months > 0 ? input.months : 3;
     const cutoff = new Date(now);
     cutoff.setMonth(now.getMonth() - months);
 
@@ -81,7 +92,7 @@ const getInvoiceStatsTool = tool(
   {
     name: "get_invoice_stats",
     description:
-      "按行业和时间范围统计 QQ 邮箱发票金额，例如：最近三个月餐饮行业一共多少钱。",
+      "按行业和时间范围统计 QQ 邮箱发票金额，例如：最近半个月餐饮行业一共多少钱。",
     schema: z.object({
       industry: z
         .string()
@@ -93,7 +104,7 @@ const getInvoiceStatsTool = tool(
         .min(1)
         .max(24)
         .optional()
-        .describe("向前追溯的月份数，例如 3 表示最近三个月。"),
+        .describe("向前追溯的月份数，例如 1 表示最近一个月（默认 1）。"),
     }),
   }
 );
@@ -205,7 +216,8 @@ function calcIndustryStats(invoices: InvoiceInfo[]): IndustryStats[] {
 }
 
 export async function runInvoiceAgent() {
-  const invoices = await getInvoices();
+  // CLI 直接跑时，默认统计最近 12 个月的发票情况
+  const invoices = await getInvoices({ months: 3 });
 
   const stats = calcIndustryStats(invoices);
 

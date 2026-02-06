@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { runInvoiceAgent } from "./qqInvoiceAgent.js";
 
 async function main() {
