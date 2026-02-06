@@ -1,0 +1,3 @@
+- Always respond in Chinese-simplified
+- LangChain 示例全部使用 TypeScript（.ts），Node 环境运行
+- 使用 DeepSeek 的 OpenAI 兼容接口：baseURL=https://api.deepseek.com
