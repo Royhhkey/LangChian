@@ -24,6 +24,25 @@ interface IndustryStats {
   count: number;
 }
 
+// 从用户自然语言问题中抽取查询参数（时间范围、行业）
+const invoiceQuerySchema = z.object({
+  months: z
+    .number()
+    .int()
+    .min(1)
+    .max(24)
+    .default(3)
+    .describe(
+      "向前追溯的月份数，例如 1 表示最近一个月。若用户没说清楚，默认 3。"
+    ),
+  industry: z
+    .string()
+    .optional()
+    .describe("要统计的行业关键词，例如“餐饮”、“交通出行”等。"),
+});
+
+type InvoiceQuery = z.infer<typeof invoiceQuerySchema>;
+
 /**
  * 按时间范围从 QQ 邮箱拉取发票相关邮件，并通过 LLM 解析成结构化发票列表。
  *
@@ -197,6 +216,48 @@ async function extractInvoicesWithLLM(
   return result;
 }
 
+// 让 LLM 先理解用户的自然语言问题，抽取出用于统计的参数（主要是 months）
+async function parseUserQuestionToQuery(
+  question: string
+): Promise<InvoiceQuery> {
+  const llm = createDeepSeekChat();
+
+  const parser = StructuredOutputParser.fromZodSchema(invoiceQuerySchema);
+
+  const prompt = new PromptTemplate({
+    template: [
+      "你是一个发票统计参数解析助手，负责从用户的自然语言问题中抽取结构化查询条件。",
+      "",
+      "【任务】",
+      "1. 从用户的问题中识别需要统计的时间范围，并转换成“向前追溯的月份数 months（整数 1-24）”。",
+      "   - 例如：",
+      "     - “最近一个月” => months=1",
+      "     - “最近三个月 / 过去三个月 / 近三个月” => months=3",
+      "     - “最近半年 / 近半年” => months=6",
+      "     - “最近一年 / 过去一年 / 近一年” => months=12",
+      "   - 如果用户没有明确时间范围，则默认 months=3。",
+      "2. 尝试识别用户关心的行业关键词，例如：餐饮、交通出行、酒店住宿、办公用品、通信服务、互联网服务 等。若未提及，则可以为空。",
+      "",
+      "【输出要求】",
+      "仅输出 JSON，结构必须符合给定的格式说明，不要添加任何解释文字。",
+      "",
+      "【格式说明】",
+      "{format_instructions}",
+      "",
+      "【用户问题】",
+      "{question}",
+    ].join("\n"),
+    inputVariables: ["question"],
+    partialVariables: {
+      format_instructions: parser.getFormatInstructions(),
+    },
+  });
+
+  const chain = prompt.pipe(llm).pipe(parser);
+  const result = await chain.invoke({ question });
+  return result;
+}
+
 function calcIndustryStats(invoices: InvoiceInfo[]): IndustryStats[] {
   const map = new Map<string, IndustryStats>();
 
@@ -215,13 +276,42 @@ function calcIndustryStats(invoices: InvoiceInfo[]): IndustryStats[] {
   return Array.from(map.values()).sort((a, b) => b.totalAmount - a.totalAmount);
 }
 
-export async function runInvoiceAgent() {
-  // CLI 直接跑时，默认统计最近 12 个月的发票情况
-  const invoices = await getInvoices({ months: 3 });
+export async function runInvoiceAgent(question?: string) {
+  let months = 3;
+  let industry: string | undefined;
 
-  const stats = calcIndustryStats(invoices);
+  // 如果用户提供了自然语言问题，则先让 LLM 理解问题，抽取出 months / industry 等参数
+  if (question && question.trim().length > 0) {
+    try {
+      const parsed = await parseUserQuestionToQuery(question);
+      months = parsed.months ?? 3;
+      industry = parsed.industry;
+    } catch (err) {
+      console.warn(
+        "解析用户问题失败，将回退到默认统计最近 3 个月全部行业。错误：",
+        err
+      );
+    }
+  }
 
-  console.log("按行业统计结果（金额单位：元）：");
+  // 先根据时间范围从 QQ 邮箱拉取原始发票数据
+  const invoices = await getInvoices({ months });
+
+  // 如果 LLM 识别出了行业，则再按行业做一次过滤
+  const filteredInvoices =
+    industry && industry.trim().length > 0
+      ? invoices.filter(
+          (inv) => inv.industry && inv.industry.includes(industry as string)
+        )
+      : invoices;
+
+  const stats = calcIndustryStats(filteredInvoices);
+
+  console.log(
+    `按行业统计结果（金额单位：元，时间范围：最近 ${months} 个月，${
+      industry ? "行业：" + industry : "全部行业"
+    }）：`
+  );
   for (const s of stats) {
     console.log(
       `${s.industry}：合计 ${s.totalAmount.toFixed(2)} 元，共 ${s.count} 张发票`
@@ -229,7 +319,7 @@ export async function runInvoiceAgent() {
   }
 
   console.log("\n详细发票列表：");
-  for (const inv of invoices) {
+  for (const inv of filteredInvoices) {
     console.log(
       `邮件ID=${inv.id}, 公司=${inv.company}, 行业=${inv.industry}, 金额=${inv.amount}, 日期=${inv.date}`
     );
@@ -240,15 +330,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const question = process.argv.slice(2).join(" ").trim();
 
   if (question) {
-    askInvoiceAgent(question)
-      .then((answer) => {
-        console.log("Agent 答复：");
-        console.log(answer);
-      })
-      .catch((err) => {
-        console.error("运行发票 agent 出错：", err);
-        process.exit(1);
-      });
+    // 如果命令行给了自然语言问题，就让 LLM 先理解问题并抽取参数，再跑统计逻辑
+    runInvoiceAgent(question).catch((err) => {
+      console.error("运行发票 agent 出错：", err);
+      process.exit(1);
+    });
   } else {
     runInvoiceAgent().catch((err) => {
       console.error("运行发票 agent 出错：", err);

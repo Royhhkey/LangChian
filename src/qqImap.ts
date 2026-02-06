@@ -87,10 +87,27 @@ export async function fetchInvoiceEmails(options?: {
 
       const attachments: InvoiceAttachment[] = [];
 
-      // 1）先保存真正的邮件附件
+      // 1）先保存真正的邮件附件（但跳过图片类附件，避免下载邮件中的图片）
       if (parsed.attachments?.length) {
         for (const att of parsed.attachments) {
           if (!att.filename || !att.content) continue;
+
+          const contentType =
+            (att as any).contentType?.toLowerCase?.() || "";
+          const lowerName = att.filename.toLowerCase();
+
+          // 不保存图片附件，只保留非图片类（例如 PDF、压缩包等）
+          if (
+            contentType.startsWith("image/") ||
+            lowerName.endsWith(".png") ||
+            lowerName.endsWith(".jpg") ||
+            lowerName.endsWith(".jpeg") ||
+            lowerName.endsWith(".gif") ||
+            lowerName.endsWith(".webp")
+          ) {
+            continue;
+          }
+
           const safeName = att.filename.replace(/[\\/:*?"<>|]/g, "_");
           const filePath = path.join(downloadDir, safeName);
           await fs.writeFile(filePath, att.content);
@@ -161,7 +178,7 @@ export async function fetchInvoiceEmails(options?: {
               continue;
             }
 
-            // 普通文件（直接就是 PDF / 图片等）
+            // 普通文件（直接就是 PDF / 其他文件等；这里也会跳过图片）
             let ext = "";
             if (contentType.includes("pdf")) {
               ext = ".pdf";
@@ -182,6 +199,19 @@ export async function fetchInvoiceEmails(options?: {
               } catch {
                 // ignore URL parse error
               }
+            }
+
+            // 如果是图片（无论是通过 content-type 还是扩展名识别），则不下载
+            const lowerExt = ext.toLowerCase();
+            if (
+              contentType.startsWith("image/") ||
+              lowerExt === ".png" ||
+              lowerExt === ".jpg" ||
+              lowerExt === ".jpeg" ||
+              lowerExt === ".gif" ||
+              lowerExt === ".webp"
+            ) {
+              continue;
             }
 
             const rawName = `invoice_link_${msg.uid}_${linkIndex}${
